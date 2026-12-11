@@ -1,129 +1,169 @@
 # /// script
-# requires-python = "~=3.14"
+# requires-python = "==3.14"
 # dependencies = [
-#     "marimo~=0.25.2",
-#     "matplotlib~=3.11.2",
-#     "pillow~=13.0.0",
-#     "pymupdf~=2.1",
+#     "marimo>=0.26.1",
+#     "pillow==13.0.0",
+#     "pymupdf==2.2",
 # ]
 # ///
 
 import marimo
 
-__generated_with = "0.25.2"
-app = marimo.App()
+__generated_with = "0.26.1"
+app = marimo.App(width="medium")
 
 with app.setup:
+    from typing import Protocol
     from collections.abc import Iterable
-    from dataclasses import dataclass
-
-    from PIL import Image
-    from pymupdf import Document, Page, Pixmap
+    from dataclasses import dataclass, field
+    from io import BytesIO
 
     import marimo as mo
-    import matplotlib.pyplot as plt
-    import matplotlib.patches as patches
-
-
-@app.cell
-def _(PIL):
-    def recurring_images(doc: Document) -> list[int]:
-        xrefs = set.intersection(*[
-            {i['xref'] for i in page.get_image_info(xrefs=True)}
-            for page in doc])
-        xrefs.discard(0) # item zero is reserved and must not be used in any way
-        return list(xrefs)
-
-    def remove_images(doc: Document, xrefs: list[int]) -> None:
-        for page in doc:
-            for xref in xrefs:
-                page.delete_image(xref)
-
-    def remove_links(doc: Document) -> None:
-        for page in doc:
-            for link in page.get_links():
-                page.delete_link(link)
-
-    def preview_image(page: Page, image_info: dict) -> PIL.Image:
-        doc = page.parent
-        xref = image_info['xref']
-        pixmap = Pixmap(doc, xref)
-        if image_info['has-mask']:
-            if smask := next((i[1] for i in page.get_images() if i[0] == xref), None):
-                pixmap = Pixmap(pixmap, Pixmap(doc, smask))
-        return pixmap.pil_image()
-
-    def preview_images(doc: Document, xrefs: Iterable[int]) -> dict[int, PIL.Image]:
-        previews = {}
-        target_images = set(xrefs)
-        for page in doc:
-            if len(previews) == len(xrefs):
-                break
-            for image_info in page.get_image_info(xrefs=True):
-                if (xref := image_info['xref']) in target_images and xref not in previews:
-                    previews[xref] = preview_image(page, image_info)
-        return previews
-
-    def preview_page(page: Page, highlight: Iterable[int] = ()) -> plt.Axes:
-        fig, ax = plt.subplots(dpi=300)
-        ax.set_axis_off()
-        ax.imshow(page.get_pixmap().pil_image())
-        target_images = list(highlight)
-        for image in page.get_image_info(xrefs=True):
-            if image['xref'] in target_images:
-                x0, y0, x1, y1 = image['bbox']
-                ax.add_patch(patches.Rectangle(
-                    xy=(x0, y0), width=x1-x0, height=y1-y0,
-                    linewidth=1, facecolor=(1, 0, 0, 0.2)))
-        return ax
-
-    return preview_images, recurring_images, remove_images, remove_links
+    import pymupdf, PIL
 
 
 @app.cell(hide_code=True)
 def _():
     mo.md(r"""
-    # Удаление водяных знаков для милых барсучков
+    # Remove watermarks from pdf
+
+    > made with :heart: for cutie 🦡
     """)
-    return
+
+
+@app.class_definition
+@dataclass(frozen=True)
+class PDFImage:
+    bbox: pymupdf.Rect
+    xref: int | None = None
+    smask: int | None = None
+
+    @staticmethod
+    def find_all(page: pymupdf.Page) -> Iterable[PDFImage]:
+        image_data = {data[0]: data for data in page.get_images()}
+        for image_info in page.get_image_info(xrefs=True):
+            xref = image_info['xref'] or None
+            bbox = pymupdf.Rect(image_info['bbox'])
+            smask = image_data.get(xref, (0, 0))[1] or None
+            yield PDFImage(xref=xref, bbox=bbox, smask=smask)
+
+    @staticmethod
+    def find_recurring(pages: Iterable[pymupdf.Page]) -> list[PDFImage]:
+        pages_seq = iter(pages)
+        if (first_page := next(pages_seq, None)) is None:
+            return []
+        recurring = set(PDFImage.find_all(first_page))
+        for page in pages_seq:
+            recurring.intersection_update(PDFImage.find_all(page))
+        return list(recurring)
+
+    def render(self, doc: pymupdf.Document) -> PIL.Image:
+        pixmap = pymupdf.Pixmap(doc, self.xref)
+        if self.smask is not None:
+            pixmap = pymupdf.Pixmap(pixmap, pymupdf.Pixmap(doc, self.smask))
+        return pixmap.pil_image()
+
+    def remove_from(self, pages: Iterable[pymupdf.Page]) -> None:
+        for page in pages:
+            page.delete_image(self.xref)
+            for link in page.get_links():
+                page.delete_link(link)
+
+
+@app.class_definition
+class PDFFile:
+    def __init__(self, name: str, data: bytes) -> None:
+        with mo.status.spinner(title=f'Parsing {name}'):
+            self.data = pymupdf.Document(stream=data)
+        self.name = name
+
+    def find_watermarks(self) -> Iterable[PDFImage]:
+        pages = mo.status.progress_bar(self.data, title=f'Scanning {self.name}', remove_on_exit=True)
+        return PDFImage.find_recurring(pages)
+
+    def preview(self, image: PDFImage) -> mo.image:
+        return image.render(self.data)
+
+    def remove_watermarks(self, watermarks: Iterable[PDFImage]) -> PDFFile:
+        for i, image in enumerate(watermarks, start=1):
+            pages = mo.status.progress_bar(
+                self.data, title=f'Processing {self.name}', remove_on_exit=True,
+                subtitle=f'{i}/{len(watermarks)}' if len(watermarks) > 1 else None)
+            image.remove_from(pages)
+        return self
+
+    def save(self) -> BytesIO:
+        return BytesIO(self.data.tobytes())
+
+
+@app.cell(hide_code=True)
+def _():
+    mo.md(r"""
+    ## 1. Upload watermarked pdfs
+    """)
 
 
 @app.cell
 def _():
-    files = mo.ui.file(label='Выбрать файл', kind="area",
-                       filetypes=['.pdf'], max_size=1_000_000_000)
-    files
-    return (files,)
+    (file_upload := mo.ui.file(kind="area", multiple=True, filetypes=['.pdf'], max_size=200_000_000))
+    return (file_upload,)
 
 
 @app.cell
-def _(files, recurring_images):
-    mo.stop(not files.value, mo.md(
-        'Выберите файл для поиска и удаления водяных знаков'
-    ).center())
+def _(file_upload):
+    file_contents = {file.name: file.contents for file in file_upload.value}
+    return (file_contents,)
 
-    file = files.value[0]
-    doc = Document(stream=file.contents)
-    imgs = recurring_images(doc)
-    return doc, file, imgs
+
+@app.cell(hide_code=True)
+def _():
+    mo.md(r"""
+    ## 2. Select watermarks to remove
+    """)
 
 
 @app.cell
-def _(doc, file, imgs, preview_images, remove_images, remove_links):
-    mo.stop(not imgs, mo.md(
-        'Водяных знаков не обнаружено'
-    ).callout(kind='warn').center())
+def _(file_contents):
+    watermarks = []
+    for _filename, _data in file_contents.items():
+        pdf = PDFFile(_filename, _data)
+        watermarks.extend([{
+            'filename': _filename,
+            'watermark': watermark,
+            'preview': mo.ui.checkbox(label=mo.image(
+                src=pdf.preview(watermark), caption=_filename, 
+                style={"max-width": "10rem", "max-height": "10rem", "object-fit": "contain"}).text),
+        } for watermark in pdf.find_watermarks()])
+    previews = mo.ui.array([w['preview'] for w in watermarks])
+    mo.hstack(previews, justify='center', gap=3)
+    return previews, watermarks
 
-    previews = preview_images(doc, imgs)
-    remove_images(doc, imgs)
-    remove_links(doc)
 
+@app.cell(hide_code=True)
+def _():
+    mo.md(r"""
+    ## 3. Download result
+    """)
+
+
+@app.cell
+def _(file_contents, file_upload):
+    mo.stop(not file_upload.value)
+    file_selection = mo.ui.dropdown(file_contents.keys(), allow_select_none=False)
+    return (file_selection,)
+
+
+@app.cell
+def _(file_contents, file_selection, previews, watermarks):
+    target_file = file_selection.value
+    target_watermarks = [w['watermark'] for w, p in zip(watermarks, previews) 
+                         if w['filename'] == target_file and p.value]
+    result = PDFFile(target_file, file_contents[target_file]).remove_watermarks(target_watermarks).save()
     mo.vstack([
-        mo.md(f'На каждом листе обнаружены и удалены водяные знаки:').callout(kind='success'),
-        mo.hstack(previews.values()),
-        mo.download(label='Скачать результат', data=doc.tobytes, filename=file.name),
-    ], align='center', gap=3)
-    return
+        mo.hstack([file_selection, mo.download(result, filename=target_file)], 
+                  justify='center', align='center', gap=1),
+        mo.pdf(result),
+    ])
 
 
 if __name__ == "__main__":
